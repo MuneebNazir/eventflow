@@ -1,0 +1,14 @@
+# Loom script: EventFlow in two minutes
+
+Setup before recording: the stack is running (`docker compose up -d --build`), the dashboard is open at http://localhost:3000 in light mode, a terminal sits next to the browser in the repo root, and the README is open on GitHub at the architecture diagram in a second tab. The spoken text is 272 words, about 136 words a minute.
+
+| Time | On screen | What I say |
+| --- | --- | --- |
+| 0:00-0:12 | Dashboard, empty event log. | "Webhooks fail in boring ways: the sender retries and you process it twice, the service behind you is down, or your worker dies halfway through. EventFlow is a webhook pipeline built to survive all three." |
+| 0:12-0:27 | Click **Valid**. A row appears as Pending and turns Succeeded within a second. Open the row: the n8n result with score, tier and summary. | "I click Valid. The API signs a fake lead, posts it to its own webhook endpoint, stores it, and queues it. The worker sends it through an n8n workflow that scores the lead, and the row updates live over server-sent events." |
+| 0:27-0:40 | Close the drawer. Click **Duplicate**. The toast shows 202 then 200. One new row, not two. | "Duplicate sends the exact same signed request twice. The first gets a 202, the second a 200 with the same event id. Redis catches it fast, and a unique constraint in Postgres is the real guarantee." |
+| 0:40-1:02 | Click **Downstream failure**. The row goes Processing, Retrying, Processing, Retrying, then Dead. The Dead letters card goes up by one. | "Downstream failure tells the n8n workflow to answer 500. Watch the row: the worker retries with exponential backoff, two seconds, then four. After the third failed attempt it gives up and parks the event as a dead letter instead of retrying forever." |
+| 1:02-1:15 | Open the dead row. Dead letter box with MAX_ATTEMPTS, then expand the stack trace on attempt 1. | "Every attempt is stored with its HTTP status, its duration and the full stack trace, so I can see exactly why it died without opening a log file." |
+| 1:15-1:27 | Click **Replay event**. The drawer shows replay 1, attempt 1, Succeeded. | "Replay moves it back to pending with a new job id. This time n8n answers 200, and the event succeeds on the first attempt of replay one." |
+| 1:27-1:48 | Terminal: `docker compose stop n8n`. Click **Valid** twice: both rows retry and go Dead. Terminal: `docker compose start n8n`. Replay both rows: Succeeded. | "Now a real outage. I stop n8n. New events still get accepted and stored, they just fail their retries and land in the dead letter queue. Nothing is lost. I start n8n again and replay them." |
+| 1:48-2:00 | README tab, architecture diagram. | "One image runs the API and the worker, Postgres is the source of truth, and BullMQ carries the jobs. The write-up covers the trade-offs and the numbers." |

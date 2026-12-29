@@ -1,4 +1,3 @@
-import { createHmac } from 'node:crypto';
 import { getQueueToken } from '@nestjs/bullmq';
 import { Test } from '@nestjs/testing';
 import type { NestExpressApplication } from '@nestjs/platform-express';
@@ -9,6 +8,8 @@ import { configureApp } from '../src/app.setup';
 import { PrismaService } from '../src/common/prisma.service';
 import { REDIS } from '../src/common/redis.module';
 import { EVENTS_QUEUE } from '../src/queue/queue.constants';
+
+export { signedHeaders } from './signing';
 
 export interface TestApp {
   app: NestExpressApplication;
@@ -43,27 +44,6 @@ export async function createTestApp(): Promise<TestApp> {
 export async function resetState({ prisma, redis }: TestApp): Promise<void> {
   await prisma.$executeRawUnsafe('TRUNCATE events CASCADE');
   await redis.flushdb();
-}
-
-/** Headers for a correctly signed request, as a sender would build them. */
-export function signedHeaders(
-  secret: string,
-  body: string,
-  options: { timestamp?: number; idempotencyKey?: string } = {},
-): Record<string, string> {
-  const timestamp = String(options.timestamp ?? Math.floor(Date.now() / 1000));
-  const signature = createHmac('sha256', secret)
-    .update(`${timestamp}.${body}`)
-    .digest('hex');
-  const headers: Record<string, string> = {
-    'Content-Type': 'application/json',
-    'X-Timestamp': timestamp,
-    'X-Signature': `sha256=${signature}`,
-  };
-  if (options.idempotencyKey !== undefined) {
-    headers['X-Idempotency-Key'] = options.idempotencyKey;
-  }
-  return headers;
 }
 
 export function demoSecret(): string {

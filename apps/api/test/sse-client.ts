@@ -1,5 +1,5 @@
 import { request, type ClientRequest, type IncomingMessage } from 'node:http';
-import { waitFor } from './worker-helpers';
+import { waitFor } from './wait';
 
 /** One parsed server-sent event: a message, or a comment line. */
 export interface SseFrame {
