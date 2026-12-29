@@ -25,6 +25,12 @@ const config: Config = {
   ],
   coverageDirectory: './coverage',
   testEnvironment: 'node',
+  // Integration tests run against the compose Postgres and Redis, on a
+  // separate database and Redis db index (see test/test-env.ts).
+  globalSetup: '<rootDir>/test/global-setup.ts',
+  setupFiles: ['<rootDir>/test/setup-env.ts'],
+  // Test files share one database and one Redis db, so they run one at a time.
+  maxWorkers: 1,
 };
 
 export default config;

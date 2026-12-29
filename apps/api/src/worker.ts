@@ -1,5 +1,6 @@
 import { Logger } from '@nestjs/common';
 import { NestFactory } from '@nestjs/core';
+import { Logger as PinoNestLogger } from 'nestjs-pino';
 import { WorkerModule } from './worker.module';
 
 /**
@@ -10,7 +11,10 @@ import { WorkerModule } from './worker.module';
  */
 async function bootstrap(): Promise<void> {
   const logger = new Logger('Worker');
-  const app = await NestFactory.createApplicationContext(WorkerModule);
+  const app = await NestFactory.createApplicationContext(WorkerModule, {
+    bufferLogs: true,
+  });
+  app.useLogger(app.get(PinoNestLogger));
   const keepAlive = setInterval(() => undefined, 60_000);
 
   const shutdown = async (signal: NodeJS.Signals): Promise<void> => {

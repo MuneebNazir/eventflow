@@ -10,6 +10,10 @@
     "build": "pnpm -r build",
     "lint": "pnpm -r lint",
     "typecheck": "pnpm -r typecheck",
-    "test": "pnpm -r test"
+    "test": "pnpm -r test",
+    "load-test": "node scripts/load-test.mjs"
+  },
+  "devDependencies": {
+    "autocannon": "9.0.0"
   }
 }

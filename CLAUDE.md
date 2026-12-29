@@ -21,7 +21,14 @@ Fault-tolerant webhook ingestion and AI automation engine. It is a portfolio pro
 
 ## Layout
 
-- `apps/api`: NestJS 12, CommonJS, Jest. Two entrypoints: `src/main.ts` (HTTP, port 3001) and `src/worker.ts` (no HTTP). Prisma schema and migrations in `prisma/`, config in `prisma.config.ts`. The Prisma client is generated into `src/generated/prisma` (gitignored) by `pnpm install` (postinstall) or `pnpm --filter @eventflow/api prisma:generate`. `PrismaService` lives in `src/common`.
+- `apps/api`: NestJS 12, CommonJS, Jest. Two entrypoints: `src/main.ts` (HTTP, port 3001) and `src/worker.ts` (no HTTP). Prisma schema and migrations in `prisma/`, config in `prisma.config.ts`. The Prisma client is generated into `src/generated/prisma` (gitignored) by `pnpm install` (postinstall) or `pnpm --filter @eventflow/api prisma:generate`.
+  - `src/config`: Zod env schema, validated by `@nestjs/config` at boot. Inject `AppConfig` (typed getters), not `ConfigService` or `process.env`.
+  - `src/common`: `PrismaService`, the shared ioredis client (`REDIS` token), `EventUpdatesPublisher` (pub/sub), `LoggingModule.forRoot(service)` (nestjs-pino).
+  - `src/app.setup.ts`: `configureApp(app)`, the HTTP pipeline shared by `main.ts` and the tests (pino logger, webhook metrics, raw body parser on `/webhooks`, JSON parser elsewhere, both 256 KB). Create the app with `{ bodyParser: false, bufferLogs: true }`.
+  - `src/webhooks`: signature guard, `IngestionService` (the spec's flow and four failure rules), `EventStore` (raw `INSERT ... ON CONFLICT DO NOTHING`).
+  - `src/queue`: BullMQ via `@nestjs/bullmq`, queue names and job id helper in `queue.constants.ts`, `EventsQueueProducer`.
+  - `src/metrics`: per-app prom-client registry, `GET /metrics`. `src/health`: `GET /health`, `GET /health/ready`.
+  - `test/`: integration tests against the compose Postgres and Redis (`*.spec.ts`, run by `pnpm test`) and `*.e2e-spec.ts` (`test:e2e`).
 - `apps/web`: Next.js 16 App Router, Tailwind CSS 4, shadcn/ui (`components.json`, components in `src/components/ui`). Built as `output: "standalone"`.
 - `packages/shared`: types and schemas used by both apps. ESM, compiled to `dist/` by its `prepare` script during `pnpm install`. Rebuild with `pnpm --filter @eventflow/shared build` after changing it.
 - `n8n/workflows/eventflow-enrich.json`: the n8n workflow, fixed id `EvFlwEnrich00001`.
@@ -41,6 +48,11 @@ Workspace (from the repo root, under Node 24):
 | `pnpm test` / `pnpm -r test` | Unit tests (Jest in api) |
 | `pnpm --filter @eventflow/api dev:worker` | Run the worker locally in watch mode |
 | `pnpm --filter @eventflow/api prisma:migrate:dev --name <name>` | Create and apply a migration against the compose Postgres (uses `DATABASE_URL` from the root `.env`) |
+| `pnpm --filter @eventflow/api test` | Unit and integration tests. Needs Postgres and Redis from compose; uses `TEST_DATABASE_URL` (created and migrated automatically) and `TEST_REDIS_URL` (db index 1, flushed per test) |
+| `pnpm --filter @eventflow/api test --reporters=default --verbose` | Same, listing every test name. Jest 30 switches to a terse "agent" reporter when it detects an AI agent's env vars (`CLAUDECODE`, `AI_AGENT`, ...) |
+| `pnpm --filter @eventflow/api test:e2e` | e2e suite (`test/*.e2e-spec.ts`), same test database |
+| `scripts/send-webhook.sh [--source demo\|crm] [--key KEY] [--bad-signature] [--url URL]` | Sign a sample lead with openssl and POST it with curl; prints body and status |
+| `pnpm load-test [--duration 20] [--connections 50]` | `scripts/load-test.mjs`: autocannon, unique signed bodies, prints p50/p90/p95/p99 |
 
 Docker (compose project name `eventflow`):
 
@@ -57,6 +69,8 @@ Docker (compose project name `eventflow`):
 | `docker compose exec redis redis-cli` | Redis shell |
 
 Ports: web 3000, api 3001, Postgres 5432, n8n 5678, Redis 6379, worker metrics 9100.
+
+API endpoints so far: `POST /webhooks/:source`, `GET /health`, `GET /health/ready`, `GET /metrics`.
 
 ## Docker notes
 
@@ -107,3 +121,57 @@ Ports: web 3000, api 3001, Postgres 5432, n8n 5678, Redis 6379, worker metrics 9
 - n8n's JS task runner runs in internal mode, which n8n 3.x logs as deprecated. External mode needs an `n8nio/runners` container that is not in the spec's service list. n8n also logs that the Python runner is unavailable; the workflow does not use Python.
 - The worker has no healthcheck yet (it has no HTTP server until the metrics endpoint in session 3) and holds its event loop open with a timer until SIGTERM. Port 9100 is mapped but nothing listens on it yet.
 - pnpm peer warnings, both from upstream scaffolds: eslint-config-next 16.5.3 pulls plugins that declare `eslint <=9` while create-next-app installs ESLint 10; @angular-devkit/core inside @nestjs/cli wants chokidar 6 and gets 5. Lint and build pass.
+
+### Session 2: ingestion and idempotency (29 Dec 2026)
+
+**Built**
+
+- Config (`src/config`): Zod schema for every variable the API and worker read, validated by `@nestjs/config` (`validationSchema`, Standard Schema). A missing or invalid value stops boot with `Config validation error: ...`. Secrets (`WEBHOOK_SECRET_*`, `ADMIN_TOKEN`) must be at least 16 characters, `DEMO_MODE` must be `true` or `false`. The worker validates the same schema.
+- Logging: nestjs-pino, one JSON line per log call, `service` field (`eventflow-api` / `eventflow-worker`), request id (`X-Request-Id` in and out). The webhook controller calls `PinoLogger.assign({ eventId })` as soon as the id exists (new or stored), and `assignResponse: true` puts it on pino-http's `request completed` line too. Headers are not logged. `/health*` and `/metrics` are not access-logged.
+- Raw body: `express.raw` mounted on `/webhooks` keeps the request body as a Buffer (any content type, limit 256 KB, `inflate: false` so a compressed body is refused with 415 instead of being verified after decompression). Parser errors are answered as JSON (`{"statusCode":413,"message":"Payload Too Large"}`). Other routes get `useBodyParser('json', { limit: '256kb' })`.
+- `WebhookSignatureGuard`: unknown source 404; then HMAC-SHA256 of `{timestamp}.{rawBody}` compared with `timingSafeEqual`, timestamp within 300 s. Every failure (missing, malformed, stale, wrong) returns the same 401 body `{"message":"Invalid signature","error":"Unauthorized","statusCode":401}`, and the digest comparison runs even when the format check fails.
+- `IngestionService`: event id `randomUUID()`, `SET idem:{source}:{key} <id> EX 86400 NX GET`, then `INSERT ... ON CONFLICT (source, idempotency_key) DO NOTHING RETURNING ...`, enqueue, publish, respond. The four failure rules are implemented and each has a test.
+- Queue: `@nestjs/bullmq` registers `events`; jobs `process-event`, id `{eventId}_{replayCount}`, 3 attempts, exponential backoff from `BACKOFF_BASE_MS`, data `{eventId, replayCount}`. No processor, so jobs sit in `wait`.
+- Publisher: `EventUpdatesPublisher` publishes `EventUpdateMessage` (type, Zod schema and `EVENT_UPDATES_CHANNEL` in `packages/shared`) on every new event.
+- Health: `GET /health` (liveness, no dependencies) and `GET /health/ready` (Postgres `SELECT 1` and Redis `PING`, 2 s timeout each, 503 with per-check status when one is down).
+- Metrics: `GET /metrics` with default process metrics, `eventflow_webhooks_received_total{source,outcome}` and `eventflow_ingest_duration_seconds{source,outcome}`, both recorded by an Express middleware mounted ahead of the body parser so 413s are counted too.
+- `scripts/send-webhook.sh` and `scripts/load-test.mjs` (`pnpm load-test`).
+- Tests: 14 integration tests (`test/webhooks.spec.ts`, every case in the prompt plus 413 and `/metrics`), unit tests for the signature check, the env schema and the health controller, and the e2e health test (now booting the full AppModule). They run against `eventflow_test` and Redis db 1; Jest's global setup creates the database and runs `prisma migrate deploy`, and refuses a database not ending in `_test` or Redis db 0.
+
+**New dependencies (exact)**
+
+- api: @nestjs/bullmq 12.1.0, bullmq 6.9.3, ioredis 6.2.0, @nestjs/config 12.1.2, zod 4.6.7, nestjs-pino 5.3.2, pino 10.4.0, pino-http 11.0.0, prom-client 15.1.3, express 5.3.0 (same version @nestjs/platform-express ships; imported for `express.raw`).
+- shared: zod 4.6.7. Root (dev): autocannon 9.0.0.
+- `pnpm-workspace.yaml`: `msgpackr-extract: false` under `allowBuilds` (optional native speedup of msgpackr, a bullmq dependency; prebuilt binaries are used when present, the JS fallback otherwise).
+
+**New environment variables** (in `.env.example`): `LOG_LEVEL` (also passed to api and worker in compose), `TEST_DATABASE_URL`, `TEST_REDIS_URL`.
+
+**Differences from the spec and the build prompt, and why**
+
+- bullmq is 6.9.3, not npm `latest` 6.9.6. 6.9.4 to 6.9.6 were published on 29 Dec 2026, inside pnpm 12's default `minimumReleaseAge` window, and pnpm refused them (it offered to add a `minimumReleaseAgeExclude` entry). The supply-chain guard was kept and the newest release outside the window was pinned. Bump once 6.9.6 is a day old if wanted.
+- The Redis write is `SET key id EX 86400 NX GET` rather than `SET NX` followed by `GET`: the same NX/EX semantics, but an existing key returns its event id in the same atomic round trip (Redis >= 7), so there is no window where the key vanishes between the two calls.
+- Rule 2 (unique conflict after a lost Redis key) also writes the stored event id back to the Redis key, overwriting the id this request had just set, so the next duplicate takes the fast path.
+- The signature is checked before the body is parsed as JSON. An unsigned or wrongly signed malformed body gets 401, a correctly signed one gets 400.
+- `eventflow_webhooks_received_total` has a fourth outcome, `error` (5xx), next to the spec's accepted, duplicate and rejected, so failed ingests are visible. `rejected` covers 400, 401, 413 and 415. Unknown sources (404) are not counted, because the label would come from the URL and could grow without bound. Every series for both sources is exported from 0 at boot.
+- The spec does not say where `event_type` comes from. It is `payload.type`, else `payload.eventType`, when that is a non-empty string, else null.
+- pino-http runs as Nest middleware, after the raw body parser, so a 413 from the parser has no access-log line (it is still in the metrics).
+- Redis pub/sub ignores the db index, so the test suite's `eventflow:updates` messages reach any subscriber on the compose Redis. Nothing subscribes yet; session 4's SSE stream will see test traffic if tests run while the dashboard is open.
+- A payload containing the JSON escape `\u0000` is valid JSON but Postgres jsonb rejects it, so it falls under rule 3 (500, key released) and the sender will keep retrying. Not handled further.
+- Jest 30 picks a terse "agent" reporter when it detects an AI agent's environment, which hides test names. Pass `--reporters=default --verbose` to see them (Commands table).
+
+**Load test (gate step 8)**
+
+`node scripts/load-test.mjs --duration 20 --connections 50` against the Docker stack (`docker compose up -d --build`, api container, `LOG_LEVEL=info` so every request writes two JSON log lines, no worker processing). Machine: Apple M1 Pro, 8 cores, 16 GB, macOS 26.5.2, Docker Desktop VM with 8 CPUs and 7.75 GB. Client: autocannon 9.0.0 on the host under Node 24.24.0, pipelining 1. Every request was a new event (unique `payload.id`) through the full path.
+
+| metric | gate run (recorded) | earlier run, same settings |
+| --- | --- | --- |
+| requests | 47,242 (all 202, 0 errors, 0 timeouts) | 49,782 (all 202, 0 errors, 0 timeouts) |
+| throughput | 2,355.0 req/s | 2,484.1 req/s |
+| p50 | 18.31 ms | 17.10 ms |
+| p90 | 29.51 ms | 28.61 ms |
+| p95 | **37.50 ms** | 35.73 ms |
+| p99 | 69.80 ms | 71.34 ms |
+| max | 267.96 ms | 173.20 ms |
+
+The recorded p95 is **37.50 ms**, from the final gate run. The earlier run is the first gate pass, before the code was reformatted with prettier (whitespace only) and the gate was rerun. Percentiles are nearest-rank over every client-side response time, so they include the Docker Desktop port-forwarding hop. The two runs left 97,128 PENDING rows in the dev database and as many jobs waiting in the `events` queue (each run also completed about 50 requests server-side that were still in flight when autocannon stopped counting). Clear them before session 3 if the worker should not process them: `docker compose exec postgres psql -U eventflow -d eventflow -c "TRUNCATE events CASCADE"` and `docker compose exec redis redis-cli FLUSHDB`.
+

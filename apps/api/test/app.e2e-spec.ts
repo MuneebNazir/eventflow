@@ -1,29 +1,28 @@
-import { Test, TestingModule } from '@nestjs/testing';
-import { INestApplication } from '@nestjs/common';
 import request from 'supertest';
-import { App } from 'supertest/types';
-import { HealthModule } from './../src/health/health.module';
+import { createTestApp, type TestApp } from './helpers';
 
-describe('GET /health (e2e)', () => {
-  let app: INestApplication<App>;
+describe('Health (e2e)', () => {
+  let t: TestApp;
 
-  beforeEach(async () => {
-    const moduleFixture: TestingModule = await Test.createTestingModule({
-      imports: [HealthModule],
-    }).compile();
-
-    app = moduleFixture.createNestApplication();
-    await app.init();
+  beforeAll(async () => {
+    t = await createTestApp();
   });
 
-  it('returns status ok', () => {
-    return request(app.getHttpServer())
+  afterAll(async () => {
+    await t.app.close();
+  });
+
+  it('GET /health returns status ok', () => {
+    return request(t.baseUrl)
       .get('/health')
       .expect(200)
       .expect({ status: 'ok' });
   });
 
-  afterEach(async () => {
-    await app.close();
+  it('GET /health/ready reports Postgres and Redis up', () => {
+    return request(t.baseUrl)
+      .get('/health/ready')
+      .expect(200)
+      .expect({ status: 'ok', checks: { postgres: 'up', redis: 'up' } });
   });
 });

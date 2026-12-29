@@ -1,9 +1,20 @@
 import { Module } from '@nestjs/common';
-import { PrismaModule } from './common/prisma.module';
+import { CommonModule } from './common/common.module';
+import { LoggingModule } from './common/logging.module';
+import { ConfigModule } from './config/config.module';
 import { HealthModule } from './health/health.module';
+import { MetricsModule } from './metrics/metrics.module';
+import { WebhooksModule } from './webhooks/webhooks.module';
 
 /** Root module of the HTTP server (src/main.ts). */
 @Module({
-  imports: [PrismaModule, HealthModule],
+  imports: [
+    ConfigModule,
+    LoggingModule.forRoot('eventflow-api'),
+    CommonModule,
+    MetricsModule,
+    HealthModule,
+    WebhooksModule,
+  ],
 })
 export class AppModule {}
