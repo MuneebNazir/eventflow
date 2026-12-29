@@ -167,12 +167,7 @@ export class IngestionService {
     }
 
     try {
-      await this.publisher.publish({
-        ...inserted,
-        lastError: null,
-        latencyMs: null,
-        completedAt: null,
-      });
+      await this.publisher.publish(inserted);
     } catch (error) {
       // Live updates are best effort; the event itself is safe.
       this.logger.warn({ err: error, source }, 'publishing the update failed');

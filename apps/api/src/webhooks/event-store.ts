@@ -1,6 +1,7 @@
 import { Injectable } from '@nestjs/common';
+import type { EventSnapshot } from '../common/event-updates.publisher';
 import { PrismaService } from '../common/prisma.service';
-import type { EventStatus } from '@eventflow/shared';
+import { SNAPSHOT_RETURNING } from '../events/events.repository';
 
 export interface NewEvent {
   id: string;
@@ -11,15 +12,8 @@ export interface NewEvent {
   payloadJson: string;
 }
 
-export interface InsertedEvent {
-  id: string;
-  source: string;
-  eventType: string | null;
-  status: EventStatus;
-  attemptCount: number;
-  replayCount: number;
-  receivedAt: Date;
-}
+/** The new row, in the shape that is published on the updates channel. */
+export type InsertedEvent = EventSnapshot;
 
 /** Postgres access for ingestion. The unique (source, idempotency_key) is the truth. */
 @Injectable()
@@ -32,14 +26,17 @@ export class EventStore {
    * conflict. Any other failure throws.
    */
   async insertIfAbsent(event: NewEvent): Promise<InsertedEvent | null> {
-    const rows = await this.prisma.$queryRaw<InsertedEvent[]>`
-      INSERT INTO events (id, source, idempotency_key, event_type, payload)
-      VALUES (${event.id}::uuid, ${event.source}, ${event.idempotencyKey},
-              ${event.eventType}, ${event.payloadJson}::jsonb)
-      ON CONFLICT (source, idempotency_key) DO NOTHING
-      RETURNING id, source, event_type AS "eventType", status::text AS status,
-                attempt_count AS "attemptCount", replay_count AS "replayCount",
-                received_at AS "receivedAt"`;
+    const rows = await this.prisma.$queryRawUnsafe<InsertedEvent[]>(
+      `INSERT INTO events (id, source, idempotency_key, event_type, payload)
+       VALUES ($1::uuid, $2, $3, $4, $5::jsonb)
+       ON CONFLICT (source, idempotency_key) DO NOTHING
+       RETURNING ${SNAPSHOT_RETURNING}`,
+      event.id,
+      event.source,
+      event.idempotencyKey,
+      event.eventType,
+      event.payloadJson,
+    );
     return rows[0] ?? null;
   }
 

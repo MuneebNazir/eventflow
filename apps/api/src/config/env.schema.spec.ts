@@ -22,6 +22,10 @@ describe('envSchema', () => {
       N8N_TIMEOUT_MS: 10_000,
       WORKER_CONCURRENCY: 5,
       WORKER_METRICS_PORT: 9100,
+      WEB_ORIGIN: 'http://localhost:3000',
+      STREAM_MAX_CLIENTS: 200,
+      SIMULATE_DAILY_CAP: 500,
+      EVENT_UPDATES_CHANNEL: 'eventflow:updates',
     });
   });
 
@@ -34,6 +38,9 @@ describe('envSchema', () => {
     ['a missing DATABASE_URL', { DATABASE_URL: undefined }],
     ['a missing N8N_SHARED_SECRET', { N8N_SHARED_SECRET: undefined }],
     ['a zero WORKER_CONCURRENCY', { WORKER_CONCURRENCY: '0' }],
+    ['a zero STREAM_MAX_CLIENTS', { STREAM_MAX_CLIENTS: '0' }],
+    ['a non-numeric SIMULATE_DAILY_CAP', { SIMULATE_DAILY_CAP: 'lots' }],
+    ['a WEB_ORIGIN that is not a URL', { WEB_ORIGIN: 'localhost' }],
   ])('rejects %s', (_label, override) => {
     expect(envSchema.safeParse({ ...valid, ...override }).success).toBe(false);
   });

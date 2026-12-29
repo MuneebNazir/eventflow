@@ -1,25 +1,19 @@
 import { Injectable } from '@nestjs/common';
-import type { EnrichResult } from '@eventflow/shared';
+import { PAYLOAD_PREVIEW_LENGTH, type EnrichResult } from '@eventflow/shared';
 import type { EventSnapshot } from '../common/event-updates.publisher';
 import { PrismaService } from '../common/prisma.service';
 
-/** Columns selected wherever a status change is published. */
-const SNAPSHOT_SELECT = {
-  id: true,
-  source: true,
-  eventType: true,
-  status: true,
-  attemptCount: true,
-  replayCount: true,
-  lastError: true,
-  latencyMs: true,
-  receivedAt: true,
-  completedAt: true,
-} as const;
-
-/** Same columns for raw `RETURNING` clauses. */
-const SNAPSHOT_RETURNING = `id, source, event_type AS "eventType", status::text AS status,
+/**
+ * Columns returned wherever a status change is published: the list shape of
+ * the dashboard (EventListItem), so the stream can forward a message as is.
+ * Every status change is a raw `UPDATE ... RETURNING` because the payload
+ * preview is computed by Postgres (`left(payload::text, 200)`), exactly as
+ * GET /api/events computes it.
+ */
+export const SNAPSHOT_RETURNING = `id, source, event_type AS "eventType", status::text AS status,
   attempt_count AS "attemptCount", replay_count AS "replayCount",
+  idempotency_key AS "idempotencyKey",
+  left(payload::text, ${PAYLOAD_PREVIEW_LENGTH}) AS "payloadPreview",
   last_error AS "lastError", latency_ms AS "latencyMs",
   received_at AS "receivedAt", completed_at AS "completedAt"`;
 
@@ -64,11 +58,12 @@ export interface ReplayedEvent {
 export class EventsRepository {
   constructor(private readonly prisma: PrismaService) {}
 
-  findForProcessing(id: string): Promise<EventForProcessing | null> {
-    return this.prisma.event.findUnique({
-      where: { id },
-      select: { ...SNAPSHOT_SELECT, payload: true },
-    });
+  async findForProcessing(id: string): Promise<EventForProcessing | null> {
+    const rows = await this.prisma.$queryRawUnsafe<EventForProcessing[]>(
+      `SELECT ${SNAPSHOT_RETURNING}, payload FROM events WHERE id = $1::uuid`,
+      id,
+    );
+    return rows[0] ?? null;
   }
 
   /**
@@ -104,21 +99,22 @@ export class EventsRepository {
     attempt: AttemptRecord,
   ): Promise<EventSnapshot> {
     const completedAt = new Date();
-    const [snapshot] = await this.prisma.$transaction([
-      this.prisma.event.update({
-        where: { id: event.id },
-        data: {
-          status: 'SUCCEEDED',
-          result,
-          lastError: null,
-          completedAt,
-          latencyMs: Math.max(
-            0,
-            completedAt.getTime() - event.receivedAt.getTime(),
-          ),
-        },
-        select: SNAPSHOT_SELECT,
-      }),
+    const latencyMs = Math.max(
+      0,
+      completedAt.getTime() - event.receivedAt.getTime(),
+    );
+    const [rows] = await this.prisma.$transaction([
+      this.prisma.$queryRawUnsafe<EventSnapshot[]>(
+        `UPDATE events
+            SET status = 'SUCCEEDED', result = $2::jsonb, last_error = NULL,
+                completed_at = $3, latency_ms = $4
+          WHERE id = $1::uuid
+          RETURNING ${SNAPSHOT_RETURNING}`,
+        event.id,
+        JSON.stringify(result),
+        completedAt,
+        latencyMs,
+      ),
       this.prisma.eventAttempt.create({
         data: {
           eventId: event.id,
@@ -129,7 +125,7 @@ export class EventsRepository {
         },
       }),
     ]);
-    return snapshot;
+    return single(rows, event.id);
   }
 
   /** The FAILED attempt row and RETRYING, in one transaction. */
@@ -137,15 +133,11 @@ export class EventsRepository {
     id: string,
     failure: FailureRecord,
   ): Promise<EventSnapshot> {
-    const [snapshot] = await this.prisma.$transaction([
-      this.prisma.event.update({
-        where: { id },
-        data: { status: 'RETRYING', lastError: failure.errorMessage },
-        select: SNAPSHOT_SELECT,
-      }),
+    const [rows] = await this.prisma.$transaction([
+      this.setFailedStatus(id, 'RETRYING', failure.errorMessage),
       this.failedAttempt(id, failure),
     ]);
-    return snapshot;
+    return single(rows, id);
   }
 
   /**
@@ -157,12 +149,8 @@ export class EventsRepository {
     failure: FailureRecord,
     reason: DeadReason,
   ): Promise<EventSnapshot> {
-    const [snapshot] = await this.prisma.$transaction([
-      this.prisma.event.update({
-        where: { id },
-        data: { status: 'DEAD', lastError: failure.errorMessage },
-        select: SNAPSHOT_SELECT,
-      }),
+    const [rows] = await this.prisma.$transaction([
+      this.setFailedStatus(id, 'DEAD', failure.errorMessage),
       this.failedAttempt(id, failure),
       this.prisma.deadLetter.create({
         data: {
@@ -174,7 +162,7 @@ export class EventsRepository {
         },
       }),
     ]);
-    return snapshot;
+    return single(rows, id);
   }
 
   /**
@@ -236,6 +224,21 @@ export class EventsRepository {
     return count;
   }
 
+  private setFailedStatus(
+    id: string,
+    status: 'RETRYING' | 'DEAD',
+    lastError: string,
+  ) {
+    return this.prisma.$queryRawUnsafe<EventSnapshot[]>(
+      `UPDATE events SET status = $2::event_status, last_error = $3
+        WHERE id = $1::uuid
+        RETURNING ${SNAPSHOT_RETURNING}`,
+      id,
+      status,
+      lastError,
+    );
+  }
+
   private failedAttempt(eventId: string, failure: FailureRecord) {
     return this.prisma.eventAttempt.create({
       data: {
@@ -251,4 +254,16 @@ export class EventsRepository {
       },
     });
   }
+}
+
+/**
+ * The one row an UPDATE by primary key returned. A raw UPDATE of a missing
+ * row returns nothing instead of throwing like Prisma's update; in these
+ * transactions the attempt insert then fails on its foreign key, so this is
+ * only a guard for the types.
+ */
+function single(rows: EventSnapshot[], id: string): EventSnapshot {
+  const row = rows[0];
+  if (!row) throw new Error(`event ${id} not found`);
+  return row;
 }

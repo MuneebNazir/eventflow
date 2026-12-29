@@ -1,3 +1,4 @@
+import { EVENT_UPDATES_CHANNEL } from '@eventflow/shared';
 import { z } from 'zod';
 
 /** "true" or "false", nothing else. */
@@ -47,6 +48,23 @@ export const envSchema = z.object({
   // Worker process.
   WORKER_CONCURRENCY: z.coerce.number().int().min(1).max(100).default(5),
   WORKER_METRICS_PORT: port.default(9100),
+  // Dashboard API (session 4).
+  /** Origin allowed by CORS (the web app). */
+  WEB_ORIGIN: z.url().default('http://localhost:3000'),
+  /** Open GET /api/stream connections per API process; 503 above it. */
+  STREAM_MAX_CLIENTS: z.coerce.number().int().min(1).default(200),
+  /** POST /api/simulate calls per UTC day, all callers together (demo mode). */
+  SIMULATE_DAILY_CAP: z.coerce.number().int().min(1).default(500),
+  /**
+   * Pub/sub channel for status changes. Leave unset: the spec's channel is
+   * eventflow:updates. Pub/sub ignores the Redis db index, so the test suite
+   * sets its own channel (test/test-env.ts) to keep test traffic out of a
+   * dashboard connected to the same Redis server.
+   */
+  EVENT_UPDATES_CHANNEL: z
+    .string()
+    .regex(/^[\w:.-]{1,100}$/, 'letters, digits and : . - _ only')
+    .default(EVENT_UPDATES_CHANNEL),
 });
 
 export type Env = z.infer<typeof envSchema>;

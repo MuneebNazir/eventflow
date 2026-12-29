@@ -6,6 +6,7 @@ import express, {
   type Response,
 } from 'express';
 import { Logger } from 'nestjs-pino';
+import { AppConfig } from './config/app-config.service';
 import { MetricsService } from './metrics/metrics.service';
 import { webhookMetricsMiddleware } from './metrics/webhook-metrics.middleware';
 
@@ -56,4 +57,14 @@ export function configureApp(app: INestApplication): void {
   );
   expressApp.use('/webhooks', rawWebhookBody());
   expressApp.useBodyParser('json', { limit: BODY_LIMIT });
+
+  // The dashboard calls the API from WEB_ORIGIN: reads, the event stream,
+  // simulate and replay. It never sends credentials or the admin token.
+  expressApp.enableCors({
+    origin: app.get(AppConfig).webOrigin,
+    methods: ['GET', 'POST'],
+    allowedHeaders: ['Content-Type'],
+    exposedHeaders: ['Retry-After', 'X-Request-Id'],
+    maxAge: 600,
+  });
 }

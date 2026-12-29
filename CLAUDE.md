@@ -29,10 +29,14 @@ Fault-tolerant webhook ingestion and AI automation engine. It is a portfolio pro
   - `src/queue`: BullMQ via `@nestjs/bullmq`, queue names, job id helper and scheduler constants in `queue.constants.ts`, `EventsQueueProducer` (`QueueModule`: events and events-dlq). Worker side (`WorkerQueueModule`, imported only by `worker.module.ts`): `EventProcessor` (one attempt of one job), `MaintenanceService` (sweeper and demo cleanup schedulers on the maintenance queue), `WorkerRunner` (creates the BullMQ `Worker`s in `start()`, closes them in `stop()`).
   - `src/n8n`: `N8nClient` (POST to the enrich webhook, one `N8N_TIMEOUT_MS` deadline, contract validation) and `N8nCallError` (retryable or not, HTTP status).
   - `src/events`: `EventsRepository` (every status transition, transactions, conditional replay update), `ReplayService`, `EventsController` (`POST /api/events/:id/replay`).
-  - `src/common/action-access.guard.ts`: `@ProtectedRoute(action)` + `ActionAccessGuard` (rate limit `rl:{action}:{ip}` in demo mode, bearer `ADMIN_TOKEN` otherwise). Session 4's simulate uses the same guard.
+  - `src/common/action-access.guard.ts`: `@ProtectedRoute(action)` + `ActionAccessGuard` (rate limit `rl:{action}:{ip}` in demo mode, bearer `ADMIN_TOKEN` otherwise). Replay and simulate use it.
+  - `src/events/events-query.service.ts`: `GET /api/events` (keyset cursor over `(received_at, id)` with microseconds) and `GET /api/events/:id`. `src/stats`: `StatsService` (one SQL statement plus BullMQ job counts), `GET /api/stats`. `src/config/public-config.controller.ts`: `GET /api/config`.
+  - `src/stream`: `StreamHub` (one dedicated ioredis subscriber per API process, fan-out to SSE clients, stats throttle, `STREAM_MAX_CLIENTS` slots tied to Nest's `@SseSignal()`), `StreamController` (`@Sse('stream')`).
+  - `src/simulate`: `fakeLead()`, `SimulateService` (signs with the demo secret, POSTs to its own `/webhooks/demo` on the port it listens on, global daily cap `rl:simulate-daily:{YYYY-MM-DD}`), `SimulateController`.
+  - Every status change is published in list shape (`EventSnapshot` = `EventListItem` fields, built by `SNAPSHOT_RETURNING` in `events.repository.ts`), so the stream forwards messages without a database read.
   - `src/metrics`: per-app prom-client registry, `GET /metrics`. Worker: `WorkerMetricsService` (own registry) and `WorkerMetricsServer` (plain `node:http` on `WORKER_METRICS_PORT`: `GET /metrics`, `GET /health`). `src/health`: `GET /health`, `GET /health/ready`.
   - `test/`: integration tests against the compose Postgres and Redis (`*.spec.ts`, run by `pnpm test`) and `*.e2e-spec.ts` (`test:e2e`). `worker.spec.ts` boots the API and the WorkerModule and replaces n8n with `n8n-stub.ts` (fixed port `TEST_N8N_STUB_PORT`, default 5699); `test-env.ts` sets `BACKOFF_BASE_MS=50`, `N8N_TIMEOUT_MS=1500` and a test `N8N_SHARED_SECRET` for every test file. `bullmq-semantics.spec.ts` pins down how BullMQ counts attempts.
-- `apps/web`: Next.js 16 App Router, Tailwind CSS 4, shadcn/ui (`components.json`, components in `src/components/ui`). Built as `output: "standalone"`.
+- `apps/web`: Next.js 16 App Router, Tailwind CSS 4, shadcn/ui (`components.json`, components in `src/components/ui`). Built as `output: "standalone"`. One client-rendered page (`src/components/dashboard/dashboard.tsx`) that talks to the API directly at `NEXT_PUBLIC_API_URL`: `src/lib/api.ts` (fetch helpers, `ApiError`), `src/lib/event-rows.ts` (how a stream message changes the loaded rows), `src/hooks/use-event-stream.ts` (EventSource, Live/Reconnecting, refetch on reconnect). Light and dark mode through next-themes. Component tests with Vitest + React Testing Library + jsdom (`vitest.config.mts`, `src/**/*.test.tsx`).
 - `packages/shared`: types and schemas used by both apps. ESM, compiled to `dist/` by its `prepare` script during `pnpm install`. Rebuild with `pnpm --filter @eventflow/shared build` after changing it.
 - `n8n/workflows/eventflow-enrich.json`: the n8n workflow, fixed id `EvFlwEnrich00001`.
 - `docker/`: Dockerfiles and the n8n-init script. `scripts/`, `docs/`.
@@ -48,7 +52,9 @@ Workspace (from the repo root, under Node 24):
 | `pnpm build` | Build every package |
 | `pnpm lint` / `pnpm -r lint` | oxlint (api, shared) and ESLint (web), warnings fail |
 | `pnpm typecheck` / `pnpm -r typecheck` | `tsc --noEmit` everywhere (`next typegen` first for web) |
-| `pnpm test` / `pnpm -r test` | Unit tests (Jest in api) |
+| `pnpm test` / `pnpm -r test` | Unit and integration tests (Jest in api, Vitest in web) |
+| `pnpm --filter @eventflow/web test --reporter=verbose` | Web component tests, listing every test name |
+| `node scripts/dashboard-check.mjs [--url http://localhost:3000]` | Headless Chromium against the running stack: Downstream failure -> DEAD -> Replay -> SUCCEEDED, screenshots into `docs/screenshots`, reports console errors (exit 1 if any). Needs `pnpm exec playwright install chromium` once |
 | `pnpm --filter @eventflow/api dev:worker` | Run the worker locally in watch mode |
 | `pnpm --filter @eventflow/api prisma:migrate:dev --name <name>` | Create and apply a migration against the compose Postgres (uses `DATABASE_URL` from the root `.env`) |
 | `pnpm --filter @eventflow/api test` | Unit and integration tests. Needs Postgres and Redis from compose; uses `TEST_DATABASE_URL` (created and migrated automatically) and `TEST_REDIS_URL` (db index 1, flushed per test) |
@@ -56,6 +62,9 @@ Workspace (from the repo root, under Node 24):
 | `pnpm --filter @eventflow/api test:e2e` | e2e suite (`test/*.e2e-spec.ts`), same test database |
 | `scripts/send-webhook.sh [--source demo\|crm] [--key KEY] [--bad-signature] [--simulate-fail] [--url URL]` | Sign a sample lead with openssl and POST it with curl; prints body and status. `--simulate-fail` adds `payload._simulate: "fail_until_replay"` (n8n answers 500 until the event is replayed) |
 | `curl -X POST localhost:3001/api/events/<id>/replay` | Replay a DEAD event (202, 409 if not DEAD, 404 if unknown). Add `-H "Authorization: Bearer $ADMIN_TOKEN"` when `DEMO_MODE=false` |
+| `curl -N localhost:3001/api/stream` | Watch the live stream (`event` and `stats` messages, `: heartbeat` every 15 s) |
+| `curl -s -X POST localhost:3001/api/simulate -H 'Content-Type: application/json' -d '{"scenario":"valid"}'` | Simulate a webhook (`valid`, `duplicate`, `downstream_failure`). 10 per minute per IP and `SIMULATE_DAILY_CAP` per day in demo mode; clear the per-IP windows with `docker compose exec redis redis-cli --scan --pattern 'rl:simulate:*'` piped to `xargs redis-cli del` |
+| `curl -s 'localhost:3001/api/events?status=DEAD&limit=10'` / `curl -s localhost:3001/api/stats` | Read endpoints |
 | `curl -s localhost:9100/metrics` | Worker metrics (`eventflow_jobs_total`, `eventflow_job_duration_seconds`, `eventflow_queue_depth`, `eventflow_dead_letters_total`) |
 | `scripts/n8n-smoke.sh [--wrong-secret] [--simulate-fail] [--replay-count N]` | Call the n8n workflow directly |
 | `pnpm load-test [--duration 20] [--connections 50] [--keep]` | `scripts/load-test.mjs`: autocannon, unique signed bodies, prints p50/p90/p95/p99. Pauses the events queue during the run, then deletes the run's events, jobs and idempotency keys and resumes the queue. `--keep` skips both |
@@ -76,7 +85,7 @@ Docker (compose project name `eventflow`):
 
 Ports: web 3000, api 3001, Postgres 5432, n8n 5678, Redis 6379, worker metrics 9100.
 
-API endpoints so far: `POST /webhooks/:source`, `POST /api/events/:id/replay`, `GET /health`, `GET /health/ready`, `GET /metrics`. Worker (port 9100): `GET /metrics`, `GET /health`.
+API endpoints: `POST /webhooks/:source`, `GET /api/stats?window=24h`, `GET /api/events`, `GET /api/events/:id`, `POST /api/events/:id/replay`, `POST /api/simulate`, `GET /api/config`, `GET /api/stream`, `GET /health`, `GET /health/ready`, `GET /metrics`. Worker (port 9100): `GET /metrics`, `GET /health`.
 
 ## Docker notes
 
@@ -230,3 +239,42 @@ Inside the processor `job.attemptsMade` is the number of attempts already finish
 - `load-test.mjs` pauses the events queue for the run, which pauses every worker for that time (any real events received meanwhile wait until it ends).
 - Gate step 6 holds a job in flight with `docker compose pause n8n` (connection accepted, no answer) and unpauses it 3 s after `docker compose stop worker`; a normal job takes about 50 ms with rules scoring, too short to stop the container in the middle.
 - Gate step 8: `LLM_API_KEY` is empty in `.env`, so the gate shows `scoredBy: "rules"`. The LLM path was verified only against the throwaway OpenAI-compatible server above, not against a real provider.
+
+### Session 4: dashboard, live stream and simulator (29 Dec 2026)
+
+**Built**
+
+- Read API: `GET /api/stats?window=24h` (also `1h`, `7d`; one SQL statement with `FILTER` and `percentile_disc(0.95)`, plus BullMQ `getJobCounts`), `GET /api/events` (filters `status`, `source`, `q`, keyset cursor, `limit` 1-100, default 50, 200-character `payloadPreview` = `left(payload::text, 200)`), `GET /api/events/:id` (full payload and result, attempts oldest first, latest dead letter), `GET /api/config` (`{demoMode}`). Response types and the list query schema live in `packages/shared`.
+- `GET /api/stream` with Nest 12's `@Sse()`: one dedicated ioredis subscriber per API process (`StreamHub`), fanned out to every client; `event` messages (the row in list shape) and `stats` messages (leading-edge throttle, at most once per second, only after a change and only while a client is connected); `: heartbeat` comment every 15 s; Nest sets `X-Accel-Buffering: no` and the other SSE headers. A slot is taken in the handler and released by the `@SseSignal()` abort (Nest aborts it on every exit path, also when it never subscribes) or the Observable teardown; 503 above `STREAM_MAX_CLIENTS`. Open streams are completed in `onModuleDestroy`, so SIGTERM does not wait on them.
+- `POST /api/simulate` (`{scenario}` only, `z.strictObject`): `fakeLead()` (name, business email, company, size, budget, message, `id` = new idempotency key `sim_<uuid>`), signed with the demo secret, POSTed to the API's own `/webhooks/demo` on the port the server actually listens on (`HttpAdapterHost`), with `X-Idempotency-Key` and the caller's `X-Request-Id`. `duplicate` sends the same signed request twice. Answers with the first delivery's status and `{scenario, eventId, deliveries: [{status, body}]}`; 502 if the ingestion endpoint does not answer. Demo mode: `ActionAccessGuard` (10 per minute per IP) plus a global daily cap in `rl:simulate-daily:{YYYY-MM-DD}` (429 with `Retry-After` until UTC midnight). Otherwise the admin token.
+- CORS for `WEB_ORIGIN` (GET and POST, header `Content-Type`, exposes `Retry-After` and `X-Request-Id`), in `configureApp`.
+- Every status change is now published in list shape: `EventSnapshot` gained `idempotencyKey` and `payloadPreview`; `markSucceeded`, `markRetrying`, `markDead` and `findForProcessing` became raw `UPDATE/SELECT ... RETURNING ${SNAPSHOT_RETURNING}` (still in the same transactions), and the ingestion insert returns the same columns. The stream forwards a message without reading Postgres, and the row equals what `GET /api/events` returns (tested).
+- Web (one client-rendered page): header with Live / Reconnecting / Connecting from the stream, repository link, light/dark toggle (next-themes, system default); four cards; simulate bar with toasts (Duplicate shows both codes; 429 shows a plain rate-limit message); event log table with status/source selects, debounced search, Load more, Replay on DEAD rows; detail drawer (facts, dead letter, attempt timeline with expandable stack traces, payload and result JSON, Replay); `useEventStream` on the browser `EventSource` straight to `NEXT_PUBLIC_API_URL`, reopening after the browser gives up (e.g. a 503) and refetching the first page, stats and open drawer on every reconnect. Row logic (`src/lib/event-rows.ts`): update in place, ignore a snapshot older than the row (replay, then attempt, then state rank), insert only rows matching the active filter, drop rows that stop matching, never append past the loaded page while Load more remains. Empty, loading and error states for table, cards and drawer. `demoMode` false (or `/api/config` unreachable) hides Simulate and Replay and shows a read-only note.
+- Tests: api 117 (was 73): `test/dashboard.spec.ts` (stats maths incl. zero events -> null, window edges, list order, microsecond cursor paging, filters, literal `q`, 400s, detail, config, CORS), `test/simulate.spec.ts` (valid 202, duplicate 202 then 200, downstream_failure, free-text 400s, 429 on the 11th call, daily cap, admin-token mode), `test/stream.spec.ts` (headers, event after ingest and after success, stats, throttle, cleanup on disconnect, 503 and slot release, test channel isolation), `src/stream/stream.hub.spec.ts` (fake timers: heartbeat, throttle, slots), `src/stats/success-rate.spec.ts`. Web 26 (Vitest): status badge, row logic and the hook with a fake EventSource, simulate bar.
+- `scripts/dashboard-check.mjs` (Playwright, Chromium headless shell): gate step 8 and the README screenshots in `docs/screenshots/`.
+
+**Test runner for web:** the installed Next.js 16.5.3 docs (`node_modules/next/dist/docs/app/guides/testing/`) give a Jest guide and a Vitest guide and recommend neither for unit/component tests. Vitest was chosen: its guide is written for this toolchain (Vitest 5, jsdom 31, Node 24.15+), it needs no Babel/SWC Jest transform, and it reads the ESM workspace package directly. One change from the guide: Vite 8 warns that the `vite-tsconfig-paths` plugin is superseded, so the config uses `resolve.tsconfigPaths: true` instead.
+
+**Test traffic and the live dashboard:** Redis pub/sub ignores the db index. The channel is now config (`EVENT_UPDATES_CHANNEL`, default `eventflow:updates`, not set anywhere in compose or `.env`), and `test/test-env.ts` always sets it to `eventflow:test:updates` for every test file (API and worker in the same process). `test/stream.spec.ts` subscribes to both channels and checks that a test event never appears on `eventflow:updates`.
+
+**Spec change (approved):** `GET /api/config` returns `{demoMode}` added to docs/SPEC.md, DASHBOARD API. No other spec edits.
+
+**New dependencies (exact)**
+
+- web: next-themes 0.4.6, sonner 2.0.8 (added by `shadcn add`), `@eventflow/shared` (workspace). Dev: vitest 5.1.2, @vitejs/plugin-react 6.4.0, jsdom 31.3.0, @testing-library/react 16.3.3, @testing-library/dom 10.4.2, @testing-library/user-event 14.6.15. shadcn components added: card, badge, table, select, input, sheet, sonner, skeleton.
+- Root (dev): playwright 1.66.1 (browser: `pnpm exec playwright install chromium`, Chrome Headless Shell 161.0.8219.4).
+- api: none (SSE is in @nestjs/common/core 12.7.6).
+
+**New environment variables** (`.env.example`, `.env`, compose for api/worker): `STREAM_MAX_CLIENTS` (200), `SIMULATE_DAILY_CAP` (500). `WEB_ORIGIN` (already in `.env.example` and compose) is now read by the api. `EVENT_UPDATES_CHANNEL` is documented commented-out; leave it unset.
+
+**Differences from the spec and the build prompt, and why**
+
+- `successRate` is a fraction 0-1 (the UI formats it as a percentage); null when succeeded + dead is 0. `total`, `succeeded`, `dead` and `p95LatencyMs` count events *received* inside the window; `p95LatencyMs` is the nearest-rank 95th percentile of `latency_ms` of SUCCEEDED events (null if none). `queue` is waiting/active/delayed of the `events` queue. `dlqCount` is the number of events currently DEAD whatever their age (equal to open dead letters), taken from Postgres rather than the `events-dlq` job count, because the demo cleanup deletes old events but not their DLQ jobs and the database is the truth. `window` accepts `1h`, `24h`, `7d`.
+- `q` matches the start of the event id (case-insensitive) or any part of the idempotency key (ILIKE, wildcards escaped). Empty filter values count as absent. 400 for an unknown status or source, a bad limit or a cursor the API did not issue.
+- `GET /api/events/:id` returns the most recent dead letter (`deadLetter`, with `replayedAt`), not every one.
+- Simulate answers with the HTTP status of the first delivery (202 for a new event) and all deliveries in the body. The daily cap counts calls, not webhooks, and uses the `rl:` prefix (`rl:simulate-daily:{date}`) as a demo-mode rate-limit counter.
+- The stream pushes stats for the 24 h window (the cards). It sends no stats on connect; the dashboard fetches `/api/stats` itself. Stats can merge several changes (e.g. DEAD, replay PENDING and SUCCEEDED inside one second give one stats message).
+- Messages can arrive out of order (the API publishes PENDING after enqueueing; the worker's PROCESSING can be first). The web row logic ignores older snapshots instead of the API reordering them.
+- `scripts/dashboard-check.mjs` starts Chromium with `--host-resolver-rules=MAP localhost 127.0.0.1`: on this machine another project's `next dev` listens on `[::1]:3000`, so `localhost:3000` reached it instead of the Docker-published web container. The page origin stays `http://localhost:3000`, matching `WEB_ORIGIN`.
+- Fixed a session 1 scaffold bug: `globals.css` had `--font-sans: var(--font-sans)` (circular), so the page fell back to a serif font; it now points at `--font-geist-sans`.
+- Gate steps 6 and 8 share one rate-limit bucket (the browser and curl both reach the API from the Docker gateway IP, 192.168.65.1). Before step 6 and again before step 8 the gate deleted the `rl:simulate:*` (and before step 8 `rl:replay:*`) keys; the daily key was left alone.

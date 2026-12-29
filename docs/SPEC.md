@@ -120,6 +120,7 @@ Enum `event_status`: `PENDING`, `PROCESSING`, `RETRYING`, `SUCCEEDED`, `DEAD`
 - `GET /api/events/:id` returns the event with its attempts and dead letter
 - `POST /api/events/:id/replay` returns 202, or 409 unless the status is `DEAD`
 - `POST /api/simulate` with `{scenario: valid | duplicate | downstream_failure}`. The server builds a fake lead payload, signs it, calls the real ingestion endpoint over HTTP and returns what came back.
+- `GET /api/config` returns `{demoMode}`, so the dashboard can hide Simulate and Replay when `DEMO_MODE` is false.
 - `GET /api/stream` is a server-sent events stream: an `event` message when one event row changes, a `stats` message at most once per second, and a heartbeat comment every 15s.
 - `GET /health`, `GET /health/ready`, `GET /metrics`
 - Access: reads are public. Replay and simulate are public but rate-limited when `DEMO_MODE` is true, and need `Authorization: Bearer ADMIN_TOKEN` when it is false.

@@ -37,7 +37,18 @@ export function useTestEnvironment(): void {
   process.env.N8N_URL = `http://127.0.0.1:${testN8nStubPort()}`;
   process.env.N8N_TIMEOUT_MS = '1500';
   process.env.N8N_SHARED_SECRET = TEST_N8N_SHARED_SECRET;
+  // Redis pub/sub ignores the db index: on the default channel, test events
+  // would reach a dashboard streaming from the compose stack. Always set,
+  // whatever the environment says.
+  process.env.EVENT_UPDATES_CHANNEL = TEST_EVENT_UPDATES_CHANNEL;
+  process.env.WEB_ORIGIN = TEST_WEB_ORIGIN;
 }
+
+/** Updates channel of the test suite; never the stack's eventflow:updates. */
+export const TEST_EVENT_UPDATES_CHANNEL = 'eventflow:test:updates';
+
+/** CORS origin during tests. */
+export const TEST_WEB_ORIGIN = 'http://web.test';
 
 /** Shared secret the worker sends to the stub during tests. */
 export const TEST_N8N_SHARED_SECRET = 'test-n8n-shared-secret-0123456789';

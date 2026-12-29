@@ -68,6 +68,24 @@ export class AppConfig {
     return this.get('WORKER_METRICS_PORT');
   }
 
+  /** Origin allowed by the API's CORS policy, without a trailing slash. */
+  get webOrigin(): string {
+    return this.get('WEB_ORIGIN').replace(/\/+$/, '');
+  }
+
+  get streamMaxClients(): number {
+    return this.get('STREAM_MAX_CLIENTS');
+  }
+
+  get simulateDailyCap(): number {
+    return this.get('SIMULATE_DAILY_CAP');
+  }
+
+  /** `eventflow:updates`, except in the test suite (see env.schema.ts). */
+  get eventUpdatesChannel(): string {
+    return this.get('EVENT_UPDATES_CHANNEL');
+  }
+
   /** Signing secret for a webhook source (env `WEBHOOK_SECRET_<SOURCE>`). */
   webhookSecret(source: WebhookSource): string {
     switch (source) {
