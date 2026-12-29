@@ -1,0 +1,27 @@
+# Dependencies and the pnpm store
+node_modules/
+.pnpm-store/
+.pnpm-debug.log*
+
+# Environment (the template is tracked, real values are not)
+.env
+.env.*
+!.env.example
+
+# Build outputs
+dist/
+.next/
+out/
+build/
+coverage/
+*.tsbuildinfo
+next-env.d.ts
+
+# Generated Prisma client
+apps/api/src/generated/
+
+# OS and editor
+.DS_Store
+*.pem
+.vscode/
+.idea/

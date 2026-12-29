@@ -1,0 +1,230 @@
+{
+  "id": "EvFlwEnrich00001",
+  "name": "EventFlow enrich",
+  "active": false,
+  "versionId": "3b1f8c2e-7d4a-4e5b-9c6d-2a1e0f9b8c71",
+  "nodes": [
+    {
+      "id": "6f0d9a52-0b39-4c43-9a0e-0d5c1b6a7e01",
+      "name": "Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2.3,
+      "position": [
+        0,
+        300
+      ],
+      "webhookId": "1f6f3b0e-5a8f-4f0b-9a0c-6d2b1c9e4a11",
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "eventflow-enrich",
+        "authentication": "none",
+        "responseMode": "responseNode",
+        "options": {}
+      }
+    },
+    {
+      "id": "6f0d9a52-0b39-4c43-9a0e-0d5c1b6a7e02",
+      "name": "Secret matches?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.3,
+      "position": [
+        240,
+        300
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "c1a7d3e2-1111-4c1e-9f00-000000000001",
+              "leftValue": "={{ ($env.N8N_SHARED_SECRET ?? '') !== '' && $json.headers['x-eventflow-secret'] === $env.N8N_SHARED_SECRET }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "6f0d9a52-0b39-4c43-9a0e-0d5c1b6a7e03",
+      "name": "Respond 401",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.5,
+      "position": [
+        480,
+        480
+      ],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "{\"error\": \"unauthorized\"}",
+        "options": {
+          "responseCode": 401,
+          "enableStreaming": false
+        }
+      }
+    },
+    {
+      "id": "6f0d9a52-0b39-4c43-9a0e-0d5c1b6a7e04",
+      "name": "Demo failure?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.3,
+      "position": [
+        480,
+        200
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "c1a7d3e2-1111-4c1e-9f00-000000000002",
+              "leftValue": "={{ $json.body?.payload?._simulate === 'fail_until_replay' && $json.body?.replayCount === 0 }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "6f0d9a52-0b39-4c43-9a0e-0d5c1b6a7e05",
+      "name": "Respond 500 (simulated)",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.5,
+      "position": [
+        720,
+        80
+      ],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "{\"error\": \"simulated downstream failure\", \"simulate\": \"fail_until_replay\"}",
+        "options": {
+          "responseCode": 500,
+          "enableStreaming": false
+        }
+      }
+    },
+    {
+      "id": "6f0d9a52-0b39-4c43-9a0e-0d5c1b6a7e06",
+      "name": "Score lead (rules)",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        720,
+        300
+      ],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "language": "javaScript",
+        "jsCode": "// Rule-based lead score (docs/SPEC.md, n8n contract; build prompt step 6).\n// Start at 30. +25 business email domain, +20 company size above 50,\n// +15 stated budget, +10 buying intent in the message.\n// Tier: hot >= 70, warm 40-69, cold < 40.\nconst body = $input.first().json.body ?? {};\nconst payload =\n  body.payload && typeof body.payload === 'object' ? body.payload : {};\n\nconst FREE_EMAIL_DOMAINS = new Set([\n  'gmail.com', 'googlemail.com', 'yahoo.com', 'ymail.com', 'hotmail.com',\n  'outlook.com', 'live.com', 'msn.com', 'icloud.com', 'me.com', 'aol.com',\n  'proton.me', 'protonmail.com', 'gmx.com', 'gmx.net', 'mail.com',\n  'yandex.com', 'zoho.com',\n]);\n\nconst email = String(payload.email ?? '').trim().toLowerCase();\nconst at = email.lastIndexOf('@');\nconst domain = at > 0 ? email.slice(at + 1) : '';\nconst businessEmail =\n  domain.includes('.') && !FREE_EMAIL_DOMAINS.has(domain);\n\nconst size = Number(payload.companySize ?? payload.company_size ?? payload.size);\nconst largeCompany = Number.isFinite(size) && size > 50;\n\nconst budget = payload.budget;\nconst statedBudget =\n  (typeof budget === 'number' && budget > 0) ||\n  (typeof budget === 'string' && budget.trim() !== '');\n\nconst message = String(payload.message ?? '');\nconst buyingIntent =\n  /\\b(buy|buying|purchase|pricing|price|quote|demo|trial|contract|subscribe|ready to)\\b/i.test(\n    message,\n  );\n\nconst signals = [];\nlet score = 30;\nif (businessEmail) { score += 25; signals.push('business email'); }\nif (largeCompany) { score += 20; signals.push('company size above 50'); }\nif (statedBudget) { score += 15; signals.push('stated budget'); }\nif (buyingIntent) { score += 10; signals.push('buying intent'); }\nscore = Math.max(0, Math.min(100, score));\n\nconst tier = score >= 70 ? 'hot' : score >= 40 ? 'warm' : 'cold';\nconst summary =\n  `Rules score ${score} (${tier}): ` +\n  (signals.length > 0 ? signals.join(', ') : 'no positive signals') +\n  '.';\n\nreturn [{ json: { score, tier, summary, scoredBy: 'rules', notified: false } }];\n"
+      }
+    },
+    {
+      "id": "6f0d9a52-0b39-4c43-9a0e-0d5c1b6a7e07",
+      "name": "Respond 200",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.5,
+      "position": [
+        960,
+        300
+      ],
+      "parameters": {
+        "respondWith": "firstIncomingItem",
+        "options": {
+          "responseCode": 200,
+          "enableStreaming": false
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Webhook": {
+      "main": [
+        [
+          {
+            "node": "Secret matches?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Secret matches?": {
+      "main": [
+        [
+          {
+            "node": "Demo failure?",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Respond 401",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Demo failure?": {
+      "main": [
+        [
+          {
+            "node": "Respond 500 (simulated)",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Score lead (rules)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Score lead (rules)": {
+      "main": [
+        [
+          {
+            "node": "Respond 200",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "pinData": {},
+  "meta": {
+    "templateCredsSetupCompleted": true
+  },
+  "tags": []
+}

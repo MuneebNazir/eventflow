@@ -1,0 +1,28 @@
+{
+  "name": "@eventflow/shared",
+  "version": "0.0.1",
+  "private": true,
+  "license": "UNLICENSED",
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": ["dist"],
+  "scripts": {
+    "prepare": "tsc -p tsconfig.build.json",
+    "build": "tsc -p tsconfig.build.json",
+    "dev": "tsc -p tsconfig.build.json --watch",
+    "lint": "oxlint --type-aware --deny-warnings src/",
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "test": "echo \"@eventflow/shared: no tests yet\""
+  },
+  "devDependencies": {
+    "@types/node": "24.19.5",
+    "oxlint": "1.100.0",
+    "oxlint-tsgolint": "7.1.2000",
+    "typescript": "6.0.3"
+  }
+}
