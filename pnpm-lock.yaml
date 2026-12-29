@@ -188,6 +188,15 @@ importers:
       autocannon:
         specifier: 9.0.0
         version: 9.0.0
+      bullmq:
+        specifier: 6.9.3
+        version: 6.9.3(ioredis@6.2.0(supports-color@8.1.1))(pg@8.23.1)
+      ioredis:
+        specifier: 6.2.0
+        version: 6.2.0(supports-color@8.1.1)
+      pg:
+        specifier: 8.23.1
+        version: 8.23.1
 
   apps/api:
     dependencies:

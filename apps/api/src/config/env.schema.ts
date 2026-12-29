@@ -40,6 +40,13 @@ export const envSchema = z.object({
   BACKOFF_BASE_MS: z.coerce.number().int().positive().default(2000),
   WEBHOOK_SECRET_DEMO: secret,
   WEBHOOK_SECRET_CRM: secret,
+  // n8n bridge (worker). Inside compose N8N_URL is http://n8n:5678.
+  N8N_URL: z.url().default('http://localhost:5678'),
+  N8N_SHARED_SECRET: secret,
+  N8N_TIMEOUT_MS: z.coerce.number().int().positive().default(10_000),
+  // Worker process.
+  WORKER_CONCURRENCY: z.coerce.number().int().min(1).max(100).default(5),
+  WORKER_METRICS_PORT: port.default(9100),
 });
 
 export type Env = z.infer<typeof envSchema>;

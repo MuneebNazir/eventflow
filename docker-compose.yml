@@ -21,6 +21,7 @@ x-app-env: &app-env
   N8N_URL: http://n8n:5678
   N8N_SHARED_SECRET: ${N8N_SHARED_SECRET}
   N8N_TIMEOUT_MS: ${N8N_TIMEOUT_MS}
+  WORKER_CONCURRENCY: ${WORKER_CONCURRENCY:-5}
   WEB_ORIGIN: ${WEB_ORIGIN}
 
 services:
@@ -57,8 +58,9 @@ services:
       retries: 10
     restart: unless-stopped
 
-  # One-shot: imports the workflow file and publishes it. Runs before n8n so the
-  # two never write to the SQLite database at the same time.
+  # One-shot: imports the LLM credential and the workflow file, and publishes
+  # the workflow. Runs before n8n so the two never write to the SQLite
+  # database at the same time.
   n8n-init:
     image: n8nio/n8n:3.7.6
     entrypoint: ["/bin/sh", "/scripts/n8n-init.sh"]
@@ -66,6 +68,9 @@ services:
       N8N_ENCRYPTION_KEY: ${N8N_ENCRYPTION_KEY}
       GENERIC_TIMEZONE: ${GENERIC_TIMEZONE:-UTC}
       N8N_DIAGNOSTICS_ENABLED: "false"
+      # Stored as an n8n credential (encrypted in SQLite), not passed to the
+      # n8n server's environment. See docker/n8n-init.sh.
+      LLM_API_KEY: ${LLM_API_KEY:-}
     volumes:
       - n8n_data:/home/node/.n8n
       - ./n8n/workflows:/workflows:ro
@@ -81,12 +86,14 @@ services:
       N8N_PORT: "5678"
       N8N_WEBHOOK_URL: http://localhost:${N8N_PORT:-5678}/
       N8N_SECURE_COOKIE: "false"
-      # The workflow reads N8N_SHARED_SECRET (and later the LLM and Slack
-      # settings) through $env. Only variables the workflow needs are passed
-      # to this container. See CLAUDE.md, "n8n".
+      # The workflow reads these through $env. Only variables the workflow
+      # needs are passed to this container. The LLM API key is not one of
+      # them: it is an n8n credential imported by n8n-init, and LLM_ENABLED
+      # is "true" when LLM_API_KEY is non-empty, empty otherwise. See
+      # CLAUDE.md, "n8n".
       N8N_BLOCK_ENV_ACCESS_IN_NODE: "false"
       N8N_SHARED_SECRET: ${N8N_SHARED_SECRET}
-      LLM_API_KEY: ${LLM_API_KEY:-}
+      LLM_ENABLED: ${LLM_API_KEY:+true}
       LLM_BASE_URL: ${LLM_BASE_URL:-}
       LLM_MODEL: ${LLM_MODEL:-}
       SLACK_WEBHOOK_URL: ${SLACK_WEBHOOK_URL:-}
@@ -161,6 +168,12 @@ services:
         condition: service_completed_successfully
       n8n:
         condition: service_healthy
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:9100/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
     stop_grace_period: 30s
     restart: unless-stopped
 

@@ -8,6 +8,7 @@ describe('envSchema', () => {
     ADMIN_TOKEN: 'admin-token-0123456789',
     WEBHOOK_SECRET_DEMO: 'demo-secret-0123456789',
     WEBHOOK_SECRET_CRM: 'crm-secret-0123456789',
+    N8N_SHARED_SECRET: 'n8n-secret-0123456789',
   };
 
   it('parses and converts a valid environment, with defaults', () => {
@@ -17,6 +18,10 @@ describe('envSchema', () => {
       DEMO_MODE: true,
       BACKOFF_BASE_MS: 50,
       LOG_LEVEL: 'info',
+      N8N_URL: 'http://localhost:5678',
+      N8N_TIMEOUT_MS: 10_000,
+      WORKER_CONCURRENCY: 5,
+      WORKER_METRICS_PORT: 9100,
     });
   });
 
@@ -27,6 +32,8 @@ describe('envSchema', () => {
     ['a non-numeric BACKOFF_BASE_MS', { BACKOFF_BASE_MS: 'fast' }],
     ['a non-redis REDIS_URL', { REDIS_URL: 'http://localhost:6379' }],
     ['a missing DATABASE_URL', { DATABASE_URL: undefined }],
+    ['a missing N8N_SHARED_SECRET', { N8N_SHARED_SECRET: undefined }],
+    ['a zero WORKER_CONCURRENCY', { WORKER_CONCURRENCY: '0' }],
   ])('rejects %s', (_label, override) => {
     expect(envSchema.safeParse({ ...valid, ...override }).success).toBe(false);
   });

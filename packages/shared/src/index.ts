@@ -83,3 +83,46 @@ export const eventUpdateMessageSchema = z.object({
 });
 
 export type EventUpdateMessage = z.infer<typeof eventUpdateMessageSchema>;
+
+// --- n8n contract (docs/SPEC.md, N8N CONTRACT) --------------------------------
+
+/** Lead tiers returned by the n8n workflow. */
+export const LEAD_TIERS = ['hot', 'warm', 'cold'] as const;
+
+export type LeadTier = (typeof LEAD_TIERS)[number];
+
+/**
+ * Body the worker POSTs to `{N8N_URL}/webhook/eventflow-enrich`, with the
+ * shared secret in the `X-EventFlow-Secret` header. `attempt` starts at 1.
+ */
+export interface EnrichRequest {
+  eventId: string;
+  source: string;
+  eventType: string | null;
+  payload: unknown;
+  attempt: number;
+  replayCount: number;
+}
+
+/**
+ * The 200 body of the n8n workflow. A body that fails this schema is an
+ * unrecoverable failure: retrying would get the same answer.
+ */
+export const enrichResultSchema = z.object({
+  score: z.number().min(0).max(100),
+  tier: z.enum(LEAD_TIERS),
+  summary: z.string(),
+  scoredBy: z.enum(['llm', 'rules']),
+  notified: z.boolean(),
+});
+
+export type EnrichResult = z.infer<typeof enrichResultSchema>;
+
+// --- Dashboard API (docs/SPEC.md, DASHBOARD API) -------------------------------
+
+/** 202 body of POST /api/events/:id/replay. */
+export interface ReplayResponse {
+  eventId: string;
+  status: 'PENDING';
+  replayCount: number;
+}

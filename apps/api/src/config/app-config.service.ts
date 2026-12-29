@@ -47,6 +47,27 @@ export class AppConfig {
     return this.get('BACKOFF_BASE_MS');
   }
 
+  /** Base URL of n8n, without a trailing slash. */
+  get n8nUrl(): string {
+    return this.get('N8N_URL').replace(/\/+$/, '');
+  }
+
+  get n8nSharedSecret(): string {
+    return this.get('N8N_SHARED_SECRET');
+  }
+
+  get n8nTimeoutMs(): number {
+    return this.get('N8N_TIMEOUT_MS');
+  }
+
+  get workerConcurrency(): number {
+    return this.get('WORKER_CONCURRENCY');
+  }
+
+  get workerMetricsPort(): number {
+    return this.get('WORKER_METRICS_PORT');
+  }
+
   /** Signing secret for a webhook source (env `WEBHOOK_SECRET_<SOURCE>`). */
   webhookSecret(source: WebhookSource): string {
     switch (source) {

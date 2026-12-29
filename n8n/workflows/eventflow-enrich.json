@@ -2,7 +2,7 @@
   "id": "EvFlwEnrich00001",
   "name": "EventFlow enrich",
   "active": false,
-  "versionId": "3b1f8c2e-7d4a-4e5b-9c6d-2a1e0f9b8c71",
+  "versionId": "3b1f8c2e-7d4a-4e5b-9c6d-2a1e0f9b8c72",
   "nodes": [
     {
       "id": "6f0d9a52-0b39-4c43-9a0e-0d5c1b6a7e01",
@@ -142,12 +142,176 @@
       }
     },
     {
+      "id": "6f0d9a52-0b39-4c43-9a0e-0d5c1b6a7e08",
+      "name": "LLM configured?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.3,
+      "position": [
+        960,
+        300
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "c1a7d3e2-1111-4c1e-9f00-000000000003",
+              "leftValue": "={{ $env.LLM_ENABLED === 'true' }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "6f0d9a52-0b39-4c43-9a0e-0d5c1b6a7e09",
+      "name": "Ask LLM",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1200,
+        160
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ ($env.LLM_BASE_URL || 'https://api.openai.com/v1').replace(/\\/+$/, '') + '/chat/completions' }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({\n  model: $env.LLM_MODEL || 'gpt-4o-mini',\n  temperature: 0,\n  response_format: { type: 'json_object' },\n  messages: [\n    {\n      role: 'system',\n      content: 'You score inbound B2B sales leads. Reply with only a JSON object with exactly these keys: '\n        + '\"score\" (integer from 0 to 100), \"tier\" (\"hot\" for 70 or more, \"warm\" for 40 to 69, \"cold\" below 40) '\n        + 'and \"summary\" (one sentence explaining the score).'\n    },\n    { role: 'user', content: 'Lead: ' + JSON.stringify($('Webhook').first().json.body?.payload ?? {}) }\n  ]\n}) }}",
+        "options": {
+          "timeout": 5000,
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true,
+              "responseFormat": "json"
+            }
+          }
+        }
+      },
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "EvFlwLlmKey00001",
+          "name": "EventFlow LLM API key"
+        }
+      },
+      "onError": "continueRegularOutput",
+      "alwaysOutputData": true
+    },
+    {
+      "id": "6f0d9a52-0b39-4c43-9a0e-0d5c1b6a7e10",
+      "name": "Use LLM score",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1440,
+        160
+      ],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "language": "javaScript",
+        "jsCode": "// Validates the LLM reply and uses it, or falls back to the rules score.\n// Any failure (HTTP error, timeout, refusal, malformed JSON, out-of-range\n// values) keeps the rules result, so the request never fails because of the\n// LLM. Build prompt step 10.\nconst rules = $('Score lead (rules)').first().json;\nconst reply = $input.first().json ?? {};\n\nfunction fromLlm() {\n  if (reply.error || reply.statusCode !== 200) return null;\n  const content = reply.body?.choices?.[0]?.message?.content;\n  if (typeof content !== 'string') return null;\n  let parsed;\n  try {\n    parsed = JSON.parse(content);\n  } catch {\n    return null;\n  }\n  if (!parsed || typeof parsed !== 'object') return null;\n  const score = Number(parsed.score);\n  const tier = String(parsed.tier ?? '').toLowerCase();\n  const summary = typeof parsed.summary === 'string' ? parsed.summary.trim() : '';\n  if (!Number.isFinite(score) || score < 0 || score > 100) return null;\n  if (!['hot', 'warm', 'cold'].includes(tier)) return null;\n  if (summary === '' || summary.length > 500) return null;\n  return { score: Math.round(score), tier, summary, scoredBy: 'llm', notified: false };\n}\n\nreturn [{ json: fromLlm() ?? rules }];\n"
+      }
+    },
+    {
+      "id": "6f0d9a52-0b39-4c43-9a0e-0d5c1b6a7e11",
+      "name": "Hot lead and Slack set?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.3,
+      "position": [
+        1680,
+        300
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "c1a7d3e2-1111-4c1e-9f00-000000000004",
+              "leftValue": "={{ ($env.SLACK_WEBHOOK_URL ?? '') !== '' && $json.tier === 'hot' }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "6f0d9a52-0b39-4c43-9a0e-0d5c1b6a7e12",
+      "name": "Post to Slack",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1920,
+        160
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.SLACK_WEBHOOK_URL }}",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ text: ':fire: Hot lead (score ' + $json.score + ', ' + $json.scoredBy + '): ' + $json.summary + ' Event ' + $('Webhook').first().json.body?.eventId }) }}",
+        "options": {
+          "timeout": 3000,
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true,
+              "responseFormat": "text"
+            }
+          }
+        }
+      },
+      "onError": "continueRegularOutput",
+      "alwaysOutputData": true
+    },
+    {
+      "id": "6f0d9a52-0b39-4c43-9a0e-0d5c1b6a7e13",
+      "name": "Mark notified",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2160,
+        160
+      ],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "language": "javaScript",
+        "jsCode": "// Slack answered: notified is true only for a 2xx. A Slack failure never\n// fails the request (build prompt step 11).\nconst result = $('Hot lead and Slack set?').first().json;\nconst reply = $input.first().json ?? {};\nconst ok = !reply.error && reply.statusCode >= 200 && reply.statusCode < 300;\nreturn [{ json: { ...result, notified: ok } }];\n"
+      }
+    },
+    {
       "id": "6f0d9a52-0b39-4c43-9a0e-0d5c1b6a7e07",
       "name": "Respond 200",
       "type": "n8n-nodes-base.respondToWebhook",
       "typeVersion": 1.5,
       "position": [
-        960,
+        2160,
         300
       ],
       "parameters": {
@@ -208,6 +372,86 @@
       ]
     },
     "Score lead (rules)": {
+      "main": [
+        [
+          {
+            "node": "LLM configured?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "LLM configured?": {
+      "main": [
+        [
+          {
+            "node": "Ask LLM",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Hot lead and Slack set?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Ask LLM": {
+      "main": [
+        [
+          {
+            "node": "Use LLM score",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Use LLM score": {
+      "main": [
+        [
+          {
+            "node": "Hot lead and Slack set?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Hot lead and Slack set?": {
+      "main": [
+        [
+          {
+            "node": "Post to Slack",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Respond 200",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Post to Slack": {
+      "main": [
+        [
+          {
+            "node": "Mark notified",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Mark notified": {
       "main": [
         [
           {

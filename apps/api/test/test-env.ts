@@ -31,4 +31,18 @@ export function useTestEnvironment(): void {
   process.env.DATABASE_URL = databaseUrl;
   process.env.REDIS_URL = redisUrl;
   process.env.LOG_LEVEL = process.env.TEST_LOG_LEVEL ?? 'silent';
+  // Worker tests: short retries, and n8n replaced by the stub server in
+  // test/n8n-stub.ts on a fixed local port.
+  process.env.BACKOFF_BASE_MS = '50';
+  process.env.N8N_URL = `http://127.0.0.1:${testN8nStubPort()}`;
+  process.env.N8N_TIMEOUT_MS = '1500';
+  process.env.N8N_SHARED_SECRET = TEST_N8N_SHARED_SECRET;
+}
+
+/** Shared secret the worker sends to the stub during tests. */
+export const TEST_N8N_SHARED_SECRET = 'test-n8n-shared-secret-0123456789';
+
+/** Port of the n8n stub (TEST_N8N_STUB_PORT, default 5699). */
+export function testN8nStubPort(): number {
+  return Number(process.env.TEST_N8N_STUB_PORT ?? 5699);
 }

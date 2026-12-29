@@ -26,9 +26,12 @@ Fault-tolerant webhook ingestion and AI automation engine. It is a portfolio pro
   - `src/common`: `PrismaService`, the shared ioredis client (`REDIS` token), `EventUpdatesPublisher` (pub/sub), `LoggingModule.forRoot(service)` (nestjs-pino).
   - `src/app.setup.ts`: `configureApp(app)`, the HTTP pipeline shared by `main.ts` and the tests (pino logger, webhook metrics, raw body parser on `/webhooks`, JSON parser elsewhere, both 256 KB). Create the app with `{ bodyParser: false, bufferLogs: true }`.
   - `src/webhooks`: signature guard, `IngestionService` (the spec's flow and four failure rules), `EventStore` (raw `INSERT ... ON CONFLICT DO NOTHING`).
-  - `src/queue`: BullMQ via `@nestjs/bullmq`, queue names and job id helper in `queue.constants.ts`, `EventsQueueProducer`.
-  - `src/metrics`: per-app prom-client registry, `GET /metrics`. `src/health`: `GET /health`, `GET /health/ready`.
-  - `test/`: integration tests against the compose Postgres and Redis (`*.spec.ts`, run by `pnpm test`) and `*.e2e-spec.ts` (`test:e2e`).
+  - `src/queue`: BullMQ via `@nestjs/bullmq`, queue names, job id helper and scheduler constants in `queue.constants.ts`, `EventsQueueProducer` (`QueueModule`: events and events-dlq). Worker side (`WorkerQueueModule`, imported only by `worker.module.ts`): `EventProcessor` (one attempt of one job), `MaintenanceService` (sweeper and demo cleanup schedulers on the maintenance queue), `WorkerRunner` (creates the BullMQ `Worker`s in `start()`, closes them in `stop()`).
+  - `src/n8n`: `N8nClient` (POST to the enrich webhook, one `N8N_TIMEOUT_MS` deadline, contract validation) and `N8nCallError` (retryable or not, HTTP status).
+  - `src/events`: `EventsRepository` (every status transition, transactions, conditional replay update), `ReplayService`, `EventsController` (`POST /api/events/:id/replay`).
+  - `src/common/action-access.guard.ts`: `@ProtectedRoute(action)` + `ActionAccessGuard` (rate limit `rl:{action}:{ip}` in demo mode, bearer `ADMIN_TOKEN` otherwise). Session 4's simulate uses the same guard.
+  - `src/metrics`: per-app prom-client registry, `GET /metrics`. Worker: `WorkerMetricsService` (own registry) and `WorkerMetricsServer` (plain `node:http` on `WORKER_METRICS_PORT`: `GET /metrics`, `GET /health`). `src/health`: `GET /health`, `GET /health/ready`.
+  - `test/`: integration tests against the compose Postgres and Redis (`*.spec.ts`, run by `pnpm test`) and `*.e2e-spec.ts` (`test:e2e`). `worker.spec.ts` boots the API and the WorkerModule and replaces n8n with `n8n-stub.ts` (fixed port `TEST_N8N_STUB_PORT`, default 5699); `test-env.ts` sets `BACKOFF_BASE_MS=50`, `N8N_TIMEOUT_MS=1500` and a test `N8N_SHARED_SECRET` for every test file. `bullmq-semantics.spec.ts` pins down how BullMQ counts attempts.
 - `apps/web`: Next.js 16 App Router, Tailwind CSS 4, shadcn/ui (`components.json`, components in `src/components/ui`). Built as `output: "standalone"`.
 - `packages/shared`: types and schemas used by both apps. ESM, compiled to `dist/` by its `prepare` script during `pnpm install`. Rebuild with `pnpm --filter @eventflow/shared build` after changing it.
 - `n8n/workflows/eventflow-enrich.json`: the n8n workflow, fixed id `EvFlwEnrich00001`.
@@ -51,8 +54,11 @@ Workspace (from the repo root, under Node 24):
 | `pnpm --filter @eventflow/api test` | Unit and integration tests. Needs Postgres and Redis from compose; uses `TEST_DATABASE_URL` (created and migrated automatically) and `TEST_REDIS_URL` (db index 1, flushed per test) |
 | `pnpm --filter @eventflow/api test --reporters=default --verbose` | Same, listing every test name. Jest 30 switches to a terse "agent" reporter when it detects an AI agent's env vars (`CLAUDECODE`, `AI_AGENT`, ...) |
 | `pnpm --filter @eventflow/api test:e2e` | e2e suite (`test/*.e2e-spec.ts`), same test database |
-| `scripts/send-webhook.sh [--source demo\|crm] [--key KEY] [--bad-signature] [--url URL]` | Sign a sample lead with openssl and POST it with curl; prints body and status |
-| `pnpm load-test [--duration 20] [--connections 50]` | `scripts/load-test.mjs`: autocannon, unique signed bodies, prints p50/p90/p95/p99 |
+| `scripts/send-webhook.sh [--source demo\|crm] [--key KEY] [--bad-signature] [--simulate-fail] [--url URL]` | Sign a sample lead with openssl and POST it with curl; prints body and status. `--simulate-fail` adds `payload._simulate: "fail_until_replay"` (n8n answers 500 until the event is replayed) |
+| `curl -X POST localhost:3001/api/events/<id>/replay` | Replay a DEAD event (202, 409 if not DEAD, 404 if unknown). Add `-H "Authorization: Bearer $ADMIN_TOKEN"` when `DEMO_MODE=false` |
+| `curl -s localhost:9100/metrics` | Worker metrics (`eventflow_jobs_total`, `eventflow_job_duration_seconds`, `eventflow_queue_depth`, `eventflow_dead_letters_total`) |
+| `scripts/n8n-smoke.sh [--wrong-secret] [--simulate-fail] [--replay-count N]` | Call the n8n workflow directly |
+| `pnpm load-test [--duration 20] [--connections 50] [--keep]` | `scripts/load-test.mjs`: autocannon, unique signed bodies, prints p50/p90/p95/p99. Pauses the events queue during the run, then deletes the run's events, jobs and idempotency keys and resumes the queue. `--keep` skips both |
 
 Docker (compose project name `eventflow`):
 
@@ -70,21 +76,25 @@ Docker (compose project name `eventflow`):
 
 Ports: web 3000, api 3001, Postgres 5432, n8n 5678, Redis 6379, worker metrics 9100.
 
-API endpoints so far: `POST /webhooks/:source`, `GET /health`, `GET /health/ready`, `GET /metrics`.
+API endpoints so far: `POST /webhooks/:source`, `POST /api/events/:id/replay`, `GET /health`, `GET /health/ready`, `GET /metrics`. Worker (port 9100): `GET /metrics`, `GET /health`.
 
 ## Docker notes
 
 - Start order: postgres and redis (healthchecks) -> migrate (one-shot `prisma migrate deploy`) -> api (healthcheck on `/health`) and worker -> web. n8n-init (one-shot) -> n8n (healthcheck on `/healthz/readiness`) -> worker.
 - api and worker share the image `eventflow-api:local` (`docker/api.Dockerfile`, target `runtime`); only the command differs. migrate uses the `migrate` target, which still has the Prisma CLI.
 - Every Node container runs `node` directly as PID 1's command (no pnpm or npm wrapper), so SIGTERM reaches the app. `stop_grace_period` is 30s.
+- The worker has a healthcheck on `http://127.0.0.1:9100/health`. On SIGTERM it logs, in order: `SIGTERM received`, `stopped taking new jobs, waiting for active jobs to finish` (with the active count), the active jobs' own lines, `active jobs finished, BullMQ workers closed`, `metrics server closed`, `Postgres connection closed`, `Redis connection closed`, `Shutdown complete`.
+- `docker compose up` or `docker compose start <service>` also re-runs exited one-shot dependencies (`migrate`, `n8n-init`), even while n8n is running. Both are idempotent, but n8n-init then writes to SQLite next to a live n8n. Use `docker compose up -d --force-recreate n8n-init n8n` when the workflow or the credential changes.
 - Inside compose, services reach each other by service name (`postgres`, `redis`, `n8n`). The host-side URLs in `.env` (`DATABASE_URL`, `REDIS_URL`, `N8N_URL`) are for tools run on the host.
 - `NEXT_PUBLIC_*` variables are baked into the web image at build time. Rebuild web after changing them.
 
 ## n8n
 
 - Image `n8nio/n8n:3.7.6`, data in SQLite on the `n8n_data` volume.
-- `docker/n8n-init.sh` runs `n8n import:workflow` then `n8n publish:workflow --id=EvFlwEnrich00001` on every boot. Import overwrites the stored copy and leaves it unpublished; publish makes it live. It runs before the n8n server starts, so both never write to SQLite at once.
-- The workflow reads the shared secret with `$env.N8N_SHARED_SECRET`. n8n blocks `$env` by default, so the n8n container sets `N8N_BLOCK_ENV_ACCESS_IN_NODE=false` and receives only the variables the workflow needs. Trade-off: anyone who can edit workflows in this n8n instance can read those variables. n8n is not exposed publicly.
+- `docker/n8n-init.sh` runs on every boot: `n8n import:credentials` (the LLM key credential), `n8n import:workflow`, then `n8n publish:workflow --id=EvFlwEnrich00001`. Import overwrites the stored copy and leaves it unpublished; publish makes it live. It runs before the n8n server starts, so both never write to SQLite at once.
+- LLM API key: an n8n **Header Auth** credential, id `EvFlwLlmKey00001`, name `EventFlow LLM API key`, header `Authorization: Bearer <LLM_API_KEY>`, used by the workflow's `Ask LLM` HTTP Request node. n8n-init builds the credential JSON from its environment with `node` into a `umask 077` temp file in the n8n-init container, imports it (n8n encrypts the plain `data` with `N8N_ENCRYPTION_KEY`, and overwrites the same id every boot, so changing or clearing the key in `.env` takes effect on the next boot) and deletes the file. The key is never in a tracked file and is not passed to the n8n server container. An empty key still imports the credential with an empty value; the n8n container gets `LLM_ENABLED: ${LLM_API_KEY:+true}` (compose interpolation: `true` when the key is set, empty otherwise), and the workflow only calls the LLM when `$env.LLM_ENABLED === 'true'`. n8n-init checks the import output for `Successfully imported 1 credential` because n8n's import commands log errors without a non-zero exit.
+- The workflow reads `$env.N8N_SHARED_SECRET`, `$env.LLM_ENABLED`, `$env.LLM_BASE_URL`, `$env.LLM_MODEL` and `$env.SLACK_WEBHOOK_URL`. n8n blocks `$env` by default, so the n8n container sets `N8N_BLOCK_ENV_ACCESS_IN_NODE=false` and receives only those variables. Trade-off: anyone who can edit workflows in this n8n instance can read them. n8n is not exposed publicly.
+- Workflow order: Webhook -> secret check (401) -> demo-failure check (500) -> rules score -> `LLM configured?` -> `Ask LLM` (POST `{LLM_BASE_URL}/chat/completions`, `response_format: json_object`, 5 s timeout, never errors) -> `Use LLM score` (validates score 0-100, tier, one summary; anything else keeps the rules result) -> `Hot lead and Slack set?` -> `Post to Slack` (3 s timeout, never errors) -> `Mark notified` (true only on a 2xx) -> 200. The LLM and Slack timeouts add up to 8 s, under the worker's 10 s `N8N_TIMEOUT_MS`.
 - To change the workflow: edit the JSON (or edit in the UI and export it over the file, keeping the id), then `docker compose up -d --force-recreate n8n-init n8n`.
 - Task runners run in internal mode (n8n logs a deprecation warning). External mode needs an extra `n8nio/runners` container, which is not in the spec's service list.
 
@@ -175,3 +185,48 @@ API endpoints so far: `POST /webhooks/:source`, `GET /health`, `GET /health/read
 
 The recorded p95 is **37.50 ms**, from the final gate run. The earlier run is the first gate pass, before the code was reformatted with prettier (whitespace only) and the gate was rerun. Percentiles are nearest-rank over every client-side response time, so they include the Docker Desktop port-forwarding hop. The two runs left 97,128 PENDING rows in the dev database and as many jobs waiting in the `events` queue (each run also completed about 50 requests server-side that were still in flight when autocannon stopped counting). Clear them before session 3 if the worker should not process them: `docker compose exec postgres psql -U eventflow -d eventflow -c "TRUNCATE events CASCADE"` and `docker compose exec redis redis-cli FLUSHDB`.
 
+
+### Session 3: worker, n8n bridge and dead letters (29 Dec 2026)
+
+**Built**
+
+- Worker (`src/worker.ts`, `WorkerModule` -> `WorkerQueueModule`): BullMQ `Worker` on `events` (concurrency `WORKER_CONCURRENCY`, default 5) and on `maintenance` (concurrency 1), created by `WorkerRunner.start()`.
+- `EventProcessor`, following the spec's WORKER section: load the event; skip if missing, SUCCEEDED, on another replay, or not in PENDING/RETRYING/PROCESSING (conditional `UPDATE ... RETURNING` to PROCESSING with `attempt_count`); POST to n8n; on success one transaction sets SUCCEEDED, `result`, `latency_ms`, `completed_at` and inserts the SUCCEEDED attempt row. On failure the FAILED attempt row (message, full stack, HTTP status, duration, start time) goes in the same transaction as the status change: RETRYING (then the error is rethrown so BullMQ backs off), or on an unrecoverable error or the last attempt DEAD plus the `dead_letters` row (`reason`, message, stack, `attempts_made`), then a `dead-event` job on `events-dlq` with the same job id, then `UnrecoverableError` so BullMQ stops. All of this runs inside the processor, not in a failed-event listener. Every status change is published on `eventflow:updates`. `payload._simulate` is stripped before the call when `DEMO_MODE=false`.
+- `N8nClient`: `fetch` with `AbortSignal.timeout(N8N_TIMEOUT_MS)` covering the whole exchange, `redirect: 'manual'`. Timeout, network error, 5xx, 408 and 429 are retryable; any other non-200 status, a non-JSON 200 and a 200 failing `enrichResultSchema` (shared package) are unrecoverable. Messages quote up to 300 characters of the response body.
+- Sweeper: job scheduler `sweep-pending` on `maintenance`, `every: 30000`. It re-adds PENDING events received more than 30 s ago (oldest first, 500 per sweep) through `EventsQueueProducer.enqueue`, i.e. under `{eventId}_{replayCount}`; BullMQ ignores the add when that job still exists. Demo cleanup: scheduler `demo-cleanup`, pattern `0 0 3 * * *` UTC, deletes events older than 24 h; upserted only when `DEMO_MODE=true` and removed otherwise (the job also re-checks). Both schedulers are upserted by every worker at boot with fixed ids, so two workers still leave one scheduler of each (tested).
+- Graceful shutdown: on SIGTERM/SIGINT `WorkerRunner.stop()` calls `Worker.close()` (stops fetching at once, resolves when active jobs finish), then the metrics server closes, then `app.close()` closes the BullMQ queues, Prisma and Redis. Each step is logged (see Docker notes).
+- Worker metrics on 9100 (`WorkerMetricsServer`): `eventflow_jobs_total{outcome=succeeded|retried|dead}`, `eventflow_job_duration_seconds{outcome}` (one attempt), `eventflow_queue_depth{state=waiting|active|delayed|failed}` (read from Redis on every scrape), `eventflow_dead_letters_total`, plus default process metrics. `GET /health` for the new compose healthcheck.
+- API: `POST /api/events/:id/replay`. One SQL statement (CTE) does the conditional `DEAD -> PENDING` update with `replay_count + 1`, `attempt_count 0` (and clears `last_error`, `result`, `latency_ms`, `completed_at`) and stamps `dead_letters.replayed_at`; then the `events-dlq` job is removed, the new job enqueued, the update published. 202 `{eventId, status: "PENDING", replayCount}`, 409 when the event is not DEAD, 404 when it does not exist, 400 for a non-uuid id. Access: `ActionAccessGuard`, 10 per minute per IP (`rl:replay:{ip}`, fixed window, 429 with `Retry-After`) when `DEMO_MODE=true`, `Authorization: Bearer ADMIN_TOKEN` (constant-time compare) when false.
+- n8n workflow: LLM branch and Slack branch (see the n8n section for the node order). Secret check and demo-failure check still come first.
+- Scripts: `send-webhook.sh --simulate-fail`; `load-test.mjs` pauses the events queue during the run and afterwards deletes the run's events (cascade), their jobs and their `idem:` keys, then resumes the queue.
+- Tests (Jest, 70 unit and integration tests, plus the 2 e2e tests): `test/worker.spec.ts` covers every case in the prompt (success; 500 x3 -> DEAD/MAX_ATTEMPTS with stack and one events-dlq job; 500 x2 then 200 -> attempt_count 3; 400 -> UNRECOVERABLE after one attempt; contract-breaking 200 -> UNRECOVERABLE; hang past the timeout -> retried; already SUCCEEDED -> no call, no change; replay -> SUCCEEDED, replay_count 1, replayed_at, empty DLQ; two simultaneous replays -> 202 + 409; replay of a non-DEAD event -> 409; sweeper picks up an orphan PENDING row in one tick; slow job finishes during shutdown) plus the demo rate limit, the fresh-PENDING sweeper case and the one-scheduler-for-two-workers case. Unit tests for the n8n client's classification, `_simulate` stripping and the admin-token branch of the guard.
+
+**How attemptsMade counts (test/bullmq-semantics.spec.ts, bullmq 6.9.3)**
+
+Inside the processor `job.attemptsMade` is the number of attempts already finished: 0 on the first run, then 1 and 2 (`attemptsStarted` is 1, 2, 3). After the job ends it counts the final attempt too: 3 after fail, fail, succeed, and 3 when all three fail. An `UnrecoverableError` on the first run fails the job after one run with `attemptsMade` 1. So the processor numbers the current attempt `attemptsMade + 1`, writes it to `attempt_count` and `event_attempts.attempt_no`, and treats `attemptsMade + 1 >= job.opts.attempts` as the last attempt.
+
+**Credential decision**
+
+`LLM_API_KEY` is an n8n Header Auth credential imported by n8n-init on every boot (details in the n8n section). Checked against the n8n 3.7.6 source of `import:credentials` in the image: it accepts a JSON array, encrypts a plain `data` object with the instance's encryption key, upserts by id and assigns new credentials to the owner's personal project (the same project the workflow is imported into). Verified end to end with a throwaway OpenAI-compatible server on the host (`LLM_API_KEY`/`LLM_BASE_URL` overridden in the shell for that run only, `.env` untouched): the request carried `Authorization: Bearer <key>`, a valid reply gave `scoredBy: "llm"`, and a non-JSON reply, a 500 and a hang past 5 s each fell back to rules with 200; a Slack URL that answered 200 gave `notified: true`, one that answered 500 or was unreachable gave `notified: false` and still 200. The temp credential file is not left in the n8n-init container. The status codes are unchanged (401 wrong secret, 500 demo failure, 200 contract body).
+`SLACK_WEBHOOK_URL` stays on `$env`: an incoming-webhook URL is the request URL itself, and no n8n credential type supplies a URL to the HTTP Request node (Header/Query/Custom Auth only add headers, query parameters or body fields), so a credential would not fit naturally.
+
+**New dependencies (exact)**
+
+- Root (dev, for `scripts/load-test.mjs` cleanup): bullmq 6.9.3, ioredis 6.2.0, pg 8.23.1 (the versions the api already uses; no new packages in the lockfile).
+- No new api or shared dependencies.
+
+**New environment variables**: `WORKER_CONCURRENCY` (default 5; in `.env.example`, `.env` and compose). The api/worker schema now also validates `N8N_URL` (default `http://localhost:5678`), `N8N_SHARED_SECRET` (required, 16+ characters), `N8N_TIMEOUT_MS` (default 10000) and `WORKER_METRICS_PORT` (default 9100), which were already in `.env.example`. Test-only: `TEST_N8N_STUB_PORT` (default 5699). The n8n container gets `LLM_ENABLED` derived by compose and no longer gets `LLM_API_KEY`; n8n-init gets `LLM_API_KEY`.
+
+**Differences from the spec and the build prompt, and why**
+
+- The attempt row and the status change (RETRYING or DEAD + dead letter) are written in one transaction; the spec only requires DEAD and the dead letter together. Same result, fewer partial states.
+- The final failure throws `UnrecoverableError` also when the cause was retryable and the attempts are used up, so BullMQ never retries a job whose event is already DEAD.
+- A job is skipped (completes without calling n8n) when the event's `replay_count` differs from the job's, or when the event is DEAD; not only when it is SUCCEEDED. This keeps an old job (e.g. a stalled one from before a replay) from touching the new run.
+- If an attempt row with the same `(event_id, replay_no, attempt_no)` already exists (a job that stalled after writing it and was re-run), the unique constraint makes that run throw; BullMQ retries and the next attempt number is free. Not handled further.
+- Replay answers 404 for an unknown event and 400 for a malformed id; the spec lists only 202 and 409. The replay body is `{eventId, status: "PENDING", replayCount}` (`ReplayResponse` in shared); the spec gives no body.
+- `eventflow_job_duration_seconds` and `eventflow_jobs_total` count attempts, not jobs (a job that fails twice then succeeds adds retried 2 and succeeded 1). `eventflow_queue_depth` has a `failed` state next to waiting, active and delayed.
+- The sweeper re-adds with the existing job id as specified. An event left PENDING while its job sits in BullMQ's failed set (every attempt failed before the event was marked PROCESSING, e.g. Postgres down) is not recovered, because BullMQ ignores the add for a kept job id.
+- The demo cleanup runs daily at 03:00 UTC. The spec says only "daily".
+- `load-test.mjs` pauses the events queue for the run, which pauses every worker for that time (any real events received meanwhile wait until it ends).
+- Gate step 6 holds a job in flight with `docker compose pause n8n` (connection accepted, no answer) and unpauses it 3 s after `docker compose stop worker`; a normal job takes about 50 ms with rules scoring, too short to stop the container in the middle.
+- Gate step 8: `LLM_API_KEY` is empty in `.env`, so the gate shows `scoredBy: "rules"`. The LLM path was verified only against the throwaway OpenAI-compatible server above, not against a real provider.
